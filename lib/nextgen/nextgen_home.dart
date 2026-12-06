@@ -781,6 +781,7 @@ class _NextGenHomeState extends State<NextGenHome> with WidgetsBindingObserver {
     }
     if (!force &&
         current != null &&
+        current.draftAccountCurrent &&
         current.connection.id == connection.id &&
         _sameAccess(current.connection, connection)) {
       return;

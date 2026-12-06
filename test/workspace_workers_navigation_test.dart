@@ -3,13 +3,16 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hermes_android/core/screens/chat_screen.dart';
 import 'package:hermes_android/core/screens/workspace_screen.dart';
+import 'package:hermes_android/core/screens/workspace_workers_screen.dart';
 import 'package:hermes_android/core/services/connection_manager.dart';
 import 'package:hermes_android/core/services/connection_mutation_barrier.dart';
 import 'package:hermes_android/core/services/gateway_turn_application_controller.dart';
+import 'package:hermes_android/core/services/hermes_sign_in.dart';
 import 'package:hermes_android/core/theme/hermes_theme.dart';
 import 'package:hermes_android/l10n/app_localizations.dart';
 import 'package:hermes_android/nextgen/data/chat_controller.dart';
 import 'package:hermes_android/nextgen/data/nextgen_gateway.dart';
+import 'package:hermes_android/nextgen/nextgen_home.dart';
 import 'package:hermes_android/nextgen/nextgen_l10n.dart';
 import 'package:hermes_android/nextgen/nextgen_preferences.dart';
 import 'package:hermes_android/nextgen/theme/nextgen_theme.dart';
@@ -310,4 +313,135 @@ void main() {
       },
     );
   }
+
+  testWidgets(
+    'NextGenHome rebuilds an epoch-stale gateway on non-forced reload so Live workers recovers',
+    (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(420, 950);
+      addTearDown(tester.view.reset);
+
+      final peer = (await tester.runAsync(WorkerPeer.start))!;
+      final prefs = await SharedPreferences.getInstance();
+      final manager = ConnectionManager(
+        prefs,
+        credentialStore: _MemCredStore(),
+        nativePushSupported: false,
+      );
+      final saved = (await tester.runAsync(
+        () => manager.saveSingleLoginConnection(
+          url: GatewayUrl.parse('http://127.0.0.1:${peer.server.port}'),
+          signInMethod: 'password',
+          label: 'Worker peer',
+          username: 'fixture',
+          password: 'fixture',
+          profile: 'work',
+        ),
+      ))!;
+      await NextGenPreferences.setCurrentConnectionId(prefs, saved.id);
+
+      final constructed = <NextGenGateway>[];
+      await withPlatformTrust(() async {
+        try {
+          await tester.pumpWidget(
+            MaterialApp(
+              localizationsDelegates: AppLocalizations.localizationsDelegates,
+              supportedLocales: AppLocalizations.supportedLocales,
+              theme: nextGenTheme(Brightness.dark, NextGenLook.instance),
+              builder: (context, child) => NgLocalizationScope(child: child!),
+              home: NextGenHome(
+                connManager: manager,
+                testGatewayFactory: (connection) {
+                  final gw = NextGenGateway(connection);
+                  constructed.add(gw);
+                  return gw;
+                },
+              ),
+            ),
+          );
+          Future<void> waitConnected(NextGenGateway gw) async {
+            final elapsed = Stopwatch()..start();
+            while (!gw.state.isConnected &&
+                elapsed.elapsed < const Duration(seconds: 6)) {
+              await tester.runAsync(
+                () => Future<void>.delayed(const Duration(milliseconds: 10)),
+              );
+              await tester.pump(const Duration(milliseconds: 25));
+            }
+            expect(gw.state.isConnected, isTrue);
+          }
+
+          await visible(tester, find.byType(NgScope));
+          expect(constructed, hasLength(1));
+          final first = constructed.single;
+          await waitConnected(first);
+          expect(first.draftAccountCurrent, isTrue);
+
+          // Advance the account mutation barrier for the active connection.
+          ConnectionMutationBarrier.begin([saved.id]).release();
+          expect(first.draftAccountCurrent, isFalse);
+
+          // Non-forced reload must rebuild the epoch-stale gateway instead of
+          // fast-returning the poisoned owner.
+          final scopeBefore = tester.widget<NgScope>(find.byType(NgScope));
+          await tester.runAsync(scopeBefore.reload);
+          await tester.pump();
+          await tester.pump();
+
+          expect(constructed, hasLength(2));
+          final second = constructed.last;
+          expect(identical(first, second), isFalse);
+          expect(first.isDisposed, isTrue);
+          expect(second.draftAccountCurrent, isTrue);
+          expect(
+            tester.widget<NgScope>(find.byType(NgScope)).gateway,
+            same(second),
+          );
+          await waitConnected(second);
+
+          // A subsequent non-forced reload without a barrier bump keeps the
+          // current healthy gateway (fast-return preserved).
+          await tester.runAsync(
+            tester.widget<NgScope>(find.byType(NgScope)).reload,
+          );
+          await tester.pump();
+          expect(constructed, hasLength(2));
+
+          // Live workers opened through the rebuilt gateway succeeds.
+          final navContext = tester.element(find.byType(Navigator).last);
+          WorkspaceWorkersScreen.capture(
+            second.workspace,
+            saved.label,
+          ).open(navContext);
+          await tester.pump();
+          await visible(tester, find.text('Stored session: stored-B'));
+          expect(
+            find.text('The gateway connection dropped. Try again.'),
+            findsNothing,
+          );
+        } finally {
+          await tester.pumpWidget(const SizedBox());
+          await tester.runAsync(peer.close);
+          await tester.pump(const Duration(seconds: 35));
+        }
+      });
+    },
+  );
+}
+
+class _MemCredStore implements CredentialStore {
+  final Map<String, String> _map = {};
+
+  @override
+  String? readCached(String key) => _map[key];
+
+  @override
+  Future<String?> read(String key) async => _map[key];
+
+  @override
+  Future<void> write(String key, String value) async => _map[key] = value;
+
+  @override
+  Future<void> delete(String key) async => _map.remove(key);
 }
